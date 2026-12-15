@@ -24,10 +24,14 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug --info
+
+      - name: List generated APKs
+        run: find . -name "*.apk"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AeroLink-debug-apk
-          path: app/build/outputs/apk/debug/*.apk'
+          path: "**/*.apk"
+          if-no-files-found: error
