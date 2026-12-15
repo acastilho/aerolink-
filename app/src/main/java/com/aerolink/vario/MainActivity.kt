@@ -458,7 +458,7 @@ fun CockpitHudScreen(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "Canal: Rampa Sul • Indicativo: CAT-01",
+                    text = PcTelemetryBridge.pttDebugStatus.value,
                     color = Color.White.copy(alpha = 0.85f),
                     fontSize = 12.sp
                 )
