@@ -1,12 +1,17 @@
 package com.aerolink.vario
 
 import android.annotation.SuppressLint
+import android.content.Context
 import android.media.*
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.compose.runtime.mutableStateOf
 import okhttp3.*
 import org.json.JSONObject
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -15,22 +20,37 @@ object PcTelemetryBridge {
     private var webSocket: WebSocket? = null
     private var lastSendMs: Long = 0L
     private var lastConnectAttemptMs: Long = 0L
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var tts: TextToSpeech? = null
 
     var serverUrl = mutableStateOf("ws://192.168.3.130:8080")
     var connectionStatus = mutableStateOf("DESCONECTADO")
-    var pttDebugStatus = mutableStateOf("Canal: Rampa Sul • Indicativo: CAT-01")
+    var lastRadioMessage = mutableStateOf("Nenhuma mensagem recebida ainda.")
+    var pttStatus = mutableStateOf("Toque no botão PTT para falar")
 
     private val pilotId = "${Build.MODEL}-${UUID.randomUUID().toString().take(4)}"
     private val pilotName = "${Build.MANUFACTURER} ${Build.MODEL}"
 
-    @Volatile
-    private var isPttRecording = false
+    var isPttRecording = mutableStateOf(false)
     private var audioTrackPlayer: AudioTrack? = null
 
     private val client = OkHttpClient.Builder()
         .pingInterval(10, TimeUnit.SECONDS)
         .connectTimeout(4, TimeUnit.SECONDS)
         .build()
+
+    fun initTts(context: Context) {
+        if (tts != null) return
+        tts = TextToSpeech(context.applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                tts?.language = Locale("pt", "BR")
+            }
+        }
+    }
+
+    private fun uiUpdate(block: () -> Unit) {
+        mainHandler.post(block)
+    }
 
     private fun ensurePlayer(sampleRate: Int = 16000): AudioTrack {
         audioTrackPlayer?.let {
@@ -67,17 +87,17 @@ object PcTelemetryBridge {
     }
 
     fun connect(url: String = serverUrl.value) {
-        serverUrl.value = url
+        uiUpdate { serverUrl.value = url }
         val now = System.currentTimeMillis()
         if (webSocket != null || now - lastConnectAttemptMs < 3000) return
         lastConnectAttemptMs = now
-        connectionStatus.value = "CONECTANDO..."
+        uiUpdate { connectionStatus.value = "CONECTANDO..." }
 
         try {
             val request = Request.Builder().url(url).build()
             webSocket = client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(ws: WebSocket, response: Response) {
-                    connectionStatus.value = "CONECTADO AO PC"
+                    uiUpdate { connectionStatus.value = "CONECTADO AO PC" }
                     ws.send(JSONObject().apply {
                         put("pilotId", pilotId)
                         put("pilotName", pilotName)
@@ -91,18 +111,20 @@ object PcTelemetryBridge {
                         val obj = JSONObject(text)
                         when (obj.optString("type")) {
                             "ping" -> ws.send("""{"type":"pong","pilotId":"$pilotId","pilotName":"$pilotName"}""")
+                            "radio_text" -> {
+                                val sender = obj.optString("pilotName", "PC")
+                                val msg = obj.optString("message", "")
+                                if (msg.isNotEmpty()) {
+                                    uiUpdate { lastRadioMessage.value = "$sender: $msg" }
+                                    tts?.speak(msg, TextToSpeech.QUEUE_FLUSH, null, "radio_msg")
+                                }
+                            }
                             "ptt_audio" -> {
                                 val b64 = obj.optString("audio")
                                 val sr = obj.optInt("sampleRate", 16000)
-                                if (b64.isNotEmpty() && !isPttRecording) {
+                                if (b64.isNotEmpty() && !isPttRecording.value) {
                                     val pcmBytes = Base64.decode(b64, Base64.NO_WRAP)
                                     ensurePlayer(sr).write(pcmBytes, 0, pcmBytes.size)
-                                }
-                            }
-                            "radio_text" -> {
-                                val msg = obj.optString("message")
-                                if (msg.isNotEmpty()) {
-                                    pttDebugStatus.value = "PC: $msg"
                                 }
                             }
                         }
@@ -111,17 +133,17 @@ object PcTelemetryBridge {
 
                 override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
                     webSocket = null
-                    connectionStatus.value = "ERRO: ${t.message?.take(28) ?: "Sem rede"}"
+                    uiUpdate { connectionStatus.value = "ERRO: ${t.message?.take(25) ?: "Sem rede"}" }
                 }
 
                 override fun onClosed(ws: WebSocket, code: Int, reason: String) {
                     webSocket = null
-                    connectionStatus.value = "DESCONECTADO"
+                    uiUpdate { connectionStatus.value = "DESCONECTADO" }
                 }
             })
         } catch (e: Exception) {
             webSocket = null
-            connectionStatus.value = "URL INVÁLIDA"
+            uiUpdate { connectionStatus.value = "URL INVÁLIDA" }
         }
     }
 
@@ -132,12 +154,28 @@ object PcTelemetryBridge {
         connect(newUrl)
     }
 
+    fun sendTextMessage(message: String) {
+        val clean = message.trim()
+        if (clean.isEmpty()) return
+        if (webSocket == null) connect()
+        val json = JSONObject().apply {
+            put("type", "radio_text")
+            put("pilotId", pilotId)
+            put("pilotName", pilotName)
+            put("message", clean)
+        }
+        val sent = webSocket?.send(json.toString()) ?: false
+        uiUpdate {
+            lastRadioMessage.value = if (sent) "Você: $clean" else "Falha ao enviar (sem conexão)"
+        }
+    }
+
     @SuppressLint("MissingPermission")
-    fun setPttTransmitting(active: Boolean) {
-        if (active == isPttRecording) return
-        isPttRecording = active
-        if (!active) {
-            pttDebugStatus.value = "Canal: Rampa Sul • Indicativo: CAT-01"
+    fun togglePtt() {
+        val nextState = !isPttRecording.value
+        isPttRecording.value = nextState
+        if (!nextState) {
+            uiUpdate { pttStatus.value = "Transmissão encerrada." }
             return
         }
 
@@ -151,34 +189,41 @@ object PcTelemetryBridge {
 
             val recorder = try {
                 AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    MediaRecorder.AudioSource.MIC,
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf
                 )
             } catch (e: Exception) {
-                pttDebugStatus.value = "ERRO MIC: Permissão negada"
-                isPttRecording = false
+                uiUpdate {
+                    isPttRecording.value = false
+                    pttStatus.value = "ERRO: Permissão de Microfone negada!"
+                }
                 return@thread
             }
 
             if (recorder.state != AudioRecord.STATE_INITIALIZED) {
                 recorder.release()
-                pttDebugStatus.value = "ERRO MIC: Hardware ocupado/negado"
-                isPttRecording = false
+                uiUpdate {
+                    isPttRecording.value = false
+                    pttStatus.value = "ERRO: Ative o Microfone nas definições da App"
+                }
                 return@thread
             }
 
             val buffer = ByteArray(3200)
-            var packetsSent = 0
+            var packets = 0
             recorder.startRecording()
             try {
-                while (isPttRecording) {
+                while (isPttRecording.value) {
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read > 0) {
-                        packetsSent++
-                        pttDebugStatus.value = "MIC ATIVO • Pacotes enviados: $packetsSent"
+                        packets++
+                        if (packets % 5 == 1) {
+                            val count = packets
+                            uiUpdate { pttStatus.value = "MIC AO VIVO • Pacotes: $count" }
+                        }
                         val b64 = Base64.encodeToString(buffer, 0, read, Base64.NO_WRAP)
                         val json = JSONObject().apply {
                             put("type", "ptt_audio")
@@ -209,7 +254,7 @@ object PcTelemetryBridge {
         lon: Double
     ) {
         val now = System.currentTimeMillis()
-        if (now - lastSendMs < 300) return
+        if (now - lastSendMs < 350) return
         lastSendMs = now
 
         if (webSocket == null) {
