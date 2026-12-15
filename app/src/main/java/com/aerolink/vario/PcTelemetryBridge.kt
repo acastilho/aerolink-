@@ -2,14 +2,22 @@ package com.aerolink.vario
 
 import android.annotation.SuppressLint
 import android.content.Context
-import android.media.*
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.compose.runtime.mutableStateOf
-import okhttp3.*
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
 import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
@@ -110,7 +118,14 @@ object PcTelemetryBridge {
                     try {
                         val obj = JSONObject(text)
                         when (obj.optString("type")) {
-                            "ping" -> ws.send("""{"type":"pong","pilotId":"$pilotId","pilotName":"$pilotName"}""")
+                            "ping" -> {
+                                val pong = JSONObject().apply {
+                                    put("type", "pong")
+                                    put("pilotId", pilotId)
+                                    put("pilotName", pilotName)
+                                }
+                                ws.send(pong.toString())
+                            }
                             "radio_text" -> {
                                 val sender = obj.optString("pilotName", "PC")
                                 val msg = obj.optString("message", "")

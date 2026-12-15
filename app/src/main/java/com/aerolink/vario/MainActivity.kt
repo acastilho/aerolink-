@@ -19,21 +19,44 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.LocalTextStyle
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import com.google.android.gms.location.*
+import com.google.android.gms.location.FusedLocationProviderClient
+import com.google.android.gms.location.LocationCallback
+import com.google.android.gms.location.LocationRequest
+import com.google.android.gms.location.LocationResult
+import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import kotlin.concurrent.thread
 import kotlin.math.PI
 import kotlin.math.max
@@ -60,7 +83,6 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val lonState = mutableDoubleStateOf(0.0)
     private val windEstimateState = mutableStateOf<WindEstimate?>(null)
     private val audioMutedState = mutableStateOf(false)
-    private val isTransmittingPtt = mutableStateOf(false)
     private val hasBarometerState = mutableStateOf(true)
 
     @Volatile
@@ -72,9 +94,9 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
-
         hasBarometerState.value = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE) != null
 
+        PcTelemetryBridge.initTts(this)
         PcTelemetryBridge.connect()
         startVarioAudioSynthesizer()
 
@@ -87,17 +109,25 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
             }
 
+            val micPermissionLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { granted ->
+                if (granted) {
+                    PcTelemetryBridge.togglePtt()
+                } else {
+                    PcTelemetryBridge.pttStatus.value = "Permissão de microfone recusada"
+                }
+            }
+
             LaunchedEffect(Unit) {
                 val needed = arrayOf(
                     Manifest.permission.ACCESS_FINE_LOCATION,
                     Manifest.permission.RECORD_AUDIO
                 )
-                if (needed.all {
-                        ContextCompat.checkSelfPermission(this@MainActivity, it) == PackageManager.PERMISSION_GRANTED
-                    }
-                ) {
+                if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED) {
                     startGpsUpdates()
-                } else {
+                }
+                if (!needed.all { ContextCompat.checkSelfPermission(this@MainActivity, it) == PackageManager.PERMISSION_GRANTED }) {
                     permissionLauncher.launch(needed)
                 }
             }
@@ -106,15 +136,23 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 altitude = altitudeState.doubleValue,
                 vario = varioState.doubleValue,
                 groundSpeedKmh = groundSpeedState.doubleValue,
-                wind = windEstimateState.value,
                 hasBarometer = hasBarometerState.value,
                 isMuted = audioMutedState.value,
                 onToggleMute = { audioMutedState.value = !audioMutedState.value },
-                isTransmitting = isTransmittingPtt.value,
-                onPttChange = { isTransmittingPtt.value = it },
                 pcUrl = PcTelemetryBridge.serverUrl.value,
                 pcStatus = PcTelemetryBridge.connectionStatus.value,
-                onReconnectPc = { newUrl -> PcTelemetryBridge.reconnect(newUrl) }
+                lastMessage = PcTelemetryBridge.lastRadioMessage.value,
+                pttActive = PcTelemetryBridge.isPttRecording.value,
+                pttStatusText = PcTelemetryBridge.pttStatus.value,
+                onReconnectPc = { newUrl -> PcTelemetryBridge.reconnect(newUrl) },
+                onSendText = { msg -> PcTelemetryBridge.sendTextMessage(msg) },
+                onTogglePtt = {
+                    if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        PcTelemetryBridge.togglePtt()
+                    } else {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }
             )
         }
     }
@@ -262,7 +300,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
             while (isRunningAudio) {
                 val v = varioState.doubleValue
-                val muted = audioMutedState.value
+                val muted = audioMutedState.value || PcTelemetryBridge.isPttRecording.value
 
                 val isClimbing = v >= 0.2
                 val isSinking = v <= -2.2
@@ -300,17 +338,21 @@ fun CockpitHudScreen(
     altitude: Double,
     vario: Double,
     groundSpeedKmh: Double,
-    wind: WindEstimate?,
     hasBarometer: Boolean,
     isMuted: Boolean,
     onToggleMute: () -> Unit,
-    isTransmitting: Boolean,
-    onPttChange: (Boolean) -> Unit,
     pcUrl: String,
     pcStatus: String,
-    onReconnectPc: (String) -> Unit
+    lastMessage: String,
+    pttActive: Boolean,
+    pttStatusText: String,
+    onReconnectPc: (String) -> Unit,
+    onSendText: (String) -> Unit,
+    onTogglePtt: () -> Unit
 ) {
     var editableUrl by remember(pcUrl) { mutableStateOf(pcUrl) }
+    var chatInput by remember { mutableStateOf("") }
+
     val varioColor = when {
         vario >= 0.2 -> Color(0xFF00E676)
         vario <= -2.0 -> Color(0xFFFF5252)
@@ -322,8 +364,9 @@ fun CockpitHudScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0D1117))
-            .padding(14.dp),
-        verticalArrangement = Arrangement.SpaceBetween
+            .verticalScroll(rememberScrollState())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
@@ -342,7 +385,7 @@ fun CockpitHudScreen(
                     containerColor = if (isMuted) Color(0xFF424242) else Color(0xFF1E88E5)
                 )
             ) {
-                Text(if (isMuted) "SOM: MUDO" else "SOM: ATIVO", fontSize = 12.sp)
+                Text(if (isMuted) "VARIO: MUDO" else "VARIO: SOM", fontSize = 12.sp)
             }
         }
 
@@ -353,7 +396,7 @@ fun CockpitHudScreen(
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
                 Text("LINK PC: $pcStatus", color = statusColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -381,28 +424,27 @@ fun CockpitHudScreen(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(18.dp),
+                    .padding(14.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("VARIO (m/s)", color = Color.Gray, fontSize = 13.sp)
+                Text("VARIO (m/s)", color = Color.Gray, fontSize = 12.sp)
                 Text(
                     text = String.format("%+.1f", vario),
                     color = varioColor,
-                    fontSize = 62.sp,
+                    fontSize = 54.sp,
                     fontWeight = FontWeight.Black
                 )
-                Spacer(modifier = Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceAround
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("ALTITUDE", color = Color.Gray, fontSize = 12.sp)
-                        Text("${altitude.toInt()} m", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("ALTITUDE", color = Color.Gray, fontSize = 11.sp)
+                        Text("${altitude.toInt()} m", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("VEL. SOLO", color = Color.Gray, fontSize = 12.sp)
-                        Text("${groundSpeedKmh.toInt()} km/h", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                        Text("VEL. SOLO", color = Color.Gray, fontSize = 11.sp)
+                        Text("${groundSpeedKmh.toInt()} km/h", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
@@ -411,55 +453,65 @@ fun CockpitHudScreen(
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(14.dp)
         ) {
-            Column(modifier = Modifier.padding(14.dp)) {
-                Text("VENTO EM ÓRBITA & METEO", color = Color(0xFF64B5F6), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(4.dp))
-                if (wind != null && wind.confidence > 0.4) {
-                    Text(
-                        text = "Vento: ${wind.speedKmh.toInt()} km/h (${wind.directionFromDeg.toInt()}°) • TAS: ${wind.airspeedKmh.toInt()} km/h",
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.SemiBold
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text("RÁDIO TEXTO (PC ↔ CELULAR)", color = Color(0xFF64B5F6), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = lastMessage,
+                    color = Color(0xFF00E676),
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = chatInput,
+                        onValueChange = { chatInput = it },
+                        placeholder = { Text("Mensagem p/ PC...", color = Color.Gray, fontSize = 13.sp) },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        textStyle = LocalTextStyle.current.copy(color = Color.White, fontSize = 14.sp)
                     )
-                } else {
-                    Text(
-                        text = "Gire 360° em térmica para calcular vetor de vento...",
-                        color = Color.LightGray,
-                        fontSize = 13.sp
-                    )
+                    Button(
+                        onClick = {
+                            if (chatInput.isNotBlank()) {
+                                onSendText(chatInput)
+                                chatInput = ""
+                            }
+                        }
+                    ) {
+                        Text("Enviar", fontSize = 12.sp)
+                    }
                 }
             }
         }
 
-        Box(
+        Button(
+            onClick = onTogglePtt,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(92.dp)
-                .clip(RoundedCornerShape(20.dp))
-                .background(if (isTransmitting) Color(0xFFD32F2F) else Color(0xFF2E7D32))
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = {
-                            onPttChange(true)
-                            tryAwaitRelease()
-                            onPttChange(false)
-                        }
-                    )
-                },
-            contentAlignment = Alignment.Center
+                .height(84.dp),
+            shape = RoundedCornerShape(18.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (pttActive) Color(0xFFD32F2F) else Color(0xFF2E7D32)
+            )
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(
-                    text = if (isTransmitting) "TRANSMITINDO VOZ (3G PTT)..." else "SEGURE PARA FALAR (PTT)",
+                    text = if (pttActive) "GRAVANDO VOZ (TOQUE P/ PARAR)" else "TOQUE PARA FALAR (PTT VOZ)",
                     color = Color.White,
-                    fontSize = 17.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = PcTelemetryBridge.pttDebugStatus.value,
-                    color = Color.White.copy(alpha = 0.85f),
+                    text = pttStatusText,
+                    color = Color.White.copy(alpha = 0.9f),
                     fontSize = 12.sp
                 )
             }
