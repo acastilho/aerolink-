@@ -36,6 +36,7 @@ import androidx.core.content.ContextCompat
 import com.google.android.gms.location.*
 import kotlin.concurrent.thread
 import kotlin.math.PI
+import kotlin.math.max
 import kotlin.math.sin
 
 class MainActivity : ComponentActivity(), SensorEventListener {
@@ -55,6 +56,8 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     private val altitudeState = mutableDoubleStateOf(0.0)
     private val varioState = mutableDoubleStateOf(0.0)
     private val groundSpeedState = mutableDoubleStateOf(0.0)
+    private val latState = mutableDoubleStateOf(0.0)
+    private val lonState = mutableDoubleStateOf(0.0)
     private val windEstimateState = mutableStateOf<WindEstimate?>(null)
     private val audioMutedState = mutableStateOf(false)
     private val isTransmittingPtt = mutableStateOf(false)
@@ -72,6 +75,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
 
         hasBarometerState.value = sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE) != null
 
+        PcTelemetryBridge.connect()
         startVarioAudioSynthesizer()
 
         setContent {
@@ -107,13 +111,17 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 isMuted = audioMutedState.value,
                 onToggleMute = { audioMutedState.value = !audioMutedState.value },
                 isTransmitting = isTransmittingPtt.value,
-                onPttChange = { isTransmittingPtt.value = it }
+                onPttChange = { isTransmittingPtt.value = it },
+                pcUrl = PcTelemetryBridge.serverUrl.value,
+                pcStatus = PcTelemetryBridge.connectionStatus.value,
+                onReconnectPc = { newUrl -> PcTelemetryBridge.reconnect(newUrl) }
             )
         }
     }
 
     override fun onResume() {
         super.onResume()
+        PcTelemetryBridge.connect()
         sensorManager.getDefaultSensor(Sensor.TYPE_PRESSURE)?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_FASTEST)
         }
@@ -133,6 +141,19 @@ class MainActivity : ComponentActivity(), SensorEventListener {
     override fun onDestroy() {
         isRunningAudio = false
         super.onDestroy()
+    }
+
+    private fun pushTelemetryToPc() {
+        val w = windEstimateState.value
+        PcTelemetryBridge.sendTelemetry(
+            vario = varioState.doubleValue,
+            altitude = altitudeState.doubleValue,
+            windSpeed = w?.speedKmh ?: 0.0,
+            windDir = w?.directionFromDeg ?: 0.0,
+            thermalStrength = max(0.0, varioState.doubleValue),
+            lat = latState.doubleValue,
+            lon = lonState.doubleValue
+        )
     }
 
     override fun onSensorChanged(event: SensorEvent) {
@@ -156,6 +177,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                     kalmanFilter.predict(earthAccelZ, dt)
                     altitudeState.doubleValue = kalmanFilter.altitude
                     varioState.doubleValue = kalmanFilter.verticalSpeed
+                    pushTelemetryToPc()
                 }
                 lastAccelTimestampNs = event.timestamp
             }
@@ -170,6 +192,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                 }
                 altitudeState.doubleValue = kalmanFilter.altitude
                 varioState.doubleValue = kalmanFilter.verticalSpeed
+                pushTelemetryToPc()
             }
         }
     }
@@ -185,7 +208,12 @@ class MainActivity : ComponentActivity(), SensorEventListener {
         fusedLocationClient.requestLocationUpdates(request, object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 val loc = result.lastLocation ?: return
+                latState.doubleValue = loc.latitude
+                lonState.doubleValue = loc.longitude
                 groundSpeedState.doubleValue = loc.speed * 3.6
+                if (!hasBarometerState.value && loc.hasAltitude()) {
+                    altitudeState.doubleValue = loc.altitude
+                }
                 if (loc.hasBearing() && loc.hasSpeed()) {
                     val sample = GpsSample(
                         timestampMs = loc.time,
@@ -196,6 +224,7 @@ class MainActivity : ComponentActivity(), SensorEventListener {
                         windEstimateState.value = it
                     }
                 }
+                pushTelemetryToPc()
             }
         }, Looper.getMainLooper())
     }
@@ -276,19 +305,24 @@ fun CockpitHudScreen(
     isMuted: Boolean,
     onToggleMute: () -> Unit,
     isTransmitting: Boolean,
-    onPttChange: (Boolean) -> Unit
+    onPttChange: (Boolean) -> Unit,
+    pcUrl: String,
+    pcStatus: String,
+    onReconnectPc: (String) -> Unit
 ) {
+    var editableUrl by remember(pcUrl) { mutableStateOf(pcUrl) }
     val varioColor = when {
         vario >= 0.2 -> Color(0xFF00E676)
         vario <= -2.0 -> Color(0xFFFF5252)
         else -> Color(0xFF90CAF9)
     }
+    val statusColor = if (pcStatus.contains("CONECTADO AO PC")) Color(0xFF00E676) else Color(0xFFFFB74D)
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0D1117))
-            .padding(16.dp),
+            .padding(14.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
@@ -315,33 +349,25 @@ fun CockpitHudScreen(
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
-            shape = RoundedCornerShape(16.dp)
+            shape = RoundedCornerShape(14.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text("VARIO (m/s)", color = Color.Gray, fontSize = 14.sp)
-                Text(
-                    text = String.format("%+.1f", vario),
-                    color = varioColor,
-                    fontSize = 72.sp,
-                    fontWeight = FontWeight.Black
-                )
-                Spacer(modifier = Modifier.height(12.dp))
+            Column(modifier = Modifier.padding(12.dp)) {
+                Text("LINK PC: $pcStatus", color = statusColor, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Spacer(modifier = Modifier.height(6.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceAround
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("ALTITUDE", color = Color.Gray, fontSize = 12.sp)
-                        Text("${altitude.toInt()} m", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-                    }
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("VEL. SOLO", color = Color.Gray, fontSize = 12.sp)
-                        Text("${groundSpeedKmh.toInt()} km/h", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                    OutlinedTextField(
+                        value = editableUrl,
+                        onValueChange = { editableUrl = it },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                        textStyle = LocalTextStyle.current.copy(color = Color.White, fontSize = 13.sp)
+                    )
+                    Button(onClick = { onReconnectPc(editableUrl) }) {
+                        Text("Ligar", fontSize = 12.sp)
                     }
                 }
             }
@@ -352,21 +378,56 @@ fun CockpitHudScreen(
             colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
             shape = RoundedCornerShape(16.dp)
         ) {
-            Column(modifier = Modifier.padding(16.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text("VARIO (m/s)", color = Color.Gray, fontSize = 13.sp)
+                Text(
+                    text = String.format("%+.1f", vario),
+                    color = varioColor,
+                    fontSize = 62.sp,
+                    fontWeight = FontWeight.Black
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceAround
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("ALTITUDE", color = Color.Gray, fontSize = 12.sp)
+                        Text("${altitude.toInt()} m", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("VEL. SOLO", color = Color.Gray, fontSize = 12.sp)
+                        Text("${groundSpeedKmh.toInt()} km/h", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF161B22)),
+            shape = RoundedCornerShape(16.dp)
+        ) {
+            Column(modifier = Modifier.padding(14.dp)) {
                 Text("VENTO EM ÓRBITA & METEO", color = Color(0xFF64B5F6), fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 if (wind != null && wind.confidence > 0.4) {
                     Text(
                         text = "Vento: ${wind.speedKmh.toInt()} km/h (${wind.directionFromDeg.toInt()}°) • TAS: ${wind.airspeedKmh.toInt()} km/h",
                         color = Color.White,
-                        fontSize = 16.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
                     )
                 } else {
                     Text(
                         text = "Gire 360° em térmica para calcular vetor de vento...",
                         color = Color.LightGray,
-                        fontSize = 14.sp
+                        fontSize = 13.sp
                     )
                 }
             }
@@ -375,7 +436,7 @@ fun CockpitHudScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(110.dp)
+                .height(92.dp)
                 .clip(RoundedCornerShape(20.dp))
                 .background(if (isTransmitting) Color(0xFFD32F2F) else Color(0xFF2E7D32))
                 .pointerInput(Unit) {
@@ -393,13 +454,13 @@ fun CockpitHudScreen(
                 Text(
                     text = if (isTransmitting) "TRANSMITINDO VOZ (3G PTT)..." else "SEGURE PARA FALAR (PTT)",
                     color = Color.White,
-                    fontSize = 18.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
                     text = "Canal: Rampa Sul • Indicativo: CAT-01",
                     color = Color.White.copy(alpha = 0.85f),
-                    fontSize = 13.sp
+                    fontSize = 12.sp
                 )
             }
         }
